@@ -1,5 +1,5 @@
 {
-  "version": "1.0.1",
+  "version": "1.0.2",
   "package_type": "complete mod installation; the game and system prerequisites are external",
   "root_files": [
     "RDR2VulkanFG.asi",
@@ -7,14 +7,14 @@
     "dinput8.dll"
   ],
   "file_count": 20,
-  "zip_bytes": 34569228,
-  "zip_sha256": "a68dbb56abd765e49c94eb81fb17b595754bd64c6f5f3a867f34ad3b87a2468b",
+  "zip_bytes": 34574412,
+  "zip_sha256": "bd32d2787723f020480caed3aa4b31d438b3b89dc13d482f2c8ab5669d83b1b9",
   "documentation_in_zip": false,
   "legal_notices_in_licenses_directory": true,
   "personal_configuration_included": false,
   "runtime_identity_verification": "PASS",
   "archive_integrity": "PASS",
-  "asi_sha256": "0f73bbf8e6120791b22a8f70f1e58ca99d06c44fdef1f1dbf84c7eb4fa31406f",
+  "asi_sha256": "df4b6493fd8abb05e4e95e853eb760e8aa8ab0e1fec17cf6c405d119caf6d4fc",
   "core_sha256": "0db2ad12bd534254e62d59c18c5a2f1708586a57b418bfd1c928c7d366387ea4",
   "loader_sha256": "ba5bce7470c319e2c5551bf2dafa7a295222d657eb95193483642ab768fdad85"
 }

@@ -1,4 +1,5 @@
 #include "config.h"
+#include "rtx20_config.h"
 #include "update_check.h"
 #include "log.h"
 #include "inimigrate.h"
@@ -73,7 +74,7 @@ static void IniPath(char* out, size_t n){
 static void WriteDefaults(const char* path){
   FILE* f=nullptr; if(fopen_s(&f,path,"w")!=0 || !f) return;
   fputs(
-    "; RDR2 Vulkan Frame Generation 1.0.1. Edit advanced settings with the game closed.\n"
+    "; RDR2 Vulkan Frame Generation 1.0.2. Edit advanced settings with the game closed.\n"
     "[fgvk]\n"
     "Enabled=1\n"
     "FGProvider=DLSSG\nDLSSGBackend=Native\nCameraSource=Neutral\nCameraMaxAgeMs=50\nCameraAudit=0\nDiagnostics=0\nIntervalLogging=0\nOutputFPSCap=0\n"
@@ -104,6 +105,8 @@ static void WriteDefaults(const char* path){
     "; ...and suspends after this many presents without one (menu / loading screen / video)\n"
     "OffAfterIdleFrames=3\n"
     "NoDLSSGraceMs=100\n"
+    "; Automatically configure a detected RTX 20 for the next launch.\n"
+    "AutoEnableRTX20=1\nEnableExperimentalRTX20=0\n"
     "; Hotkeys as Windows virtual-key codes (decimal or 0x hex; 0 disables). 106 = numpad *, 35 = End\n"
     "KeyToggleFG=0x6A\n"
     "KeyCycleFrames=0x23\n", f);
@@ -130,6 +133,7 @@ void LoadConfig(){
   c.nativeDLSSGBackend=_stricmp(backend,"Bridge")!=0;
   if(c.provider==FGProvider::DLSSGBridge && c.nativeDLSSGBackend)c.provider=FGProvider::DLSSG;
   c.experimentalRTX20=GetPrivateProfileIntA("fgvk","EnableExperimentalRTX20",0,path)!=0;
+  c.autoRTX20=GetPrivateProfileIntA("fgvk","AutoEnableRTX20",1,path)!=0;
   if(c.experimentalRTX20){
     c.nativeDLSSGBackend=false;
     if(c.provider==FGProvider::DLSSG)c.provider=FGProvider::DLSSGBridge;
@@ -178,6 +182,7 @@ void LoadConfig(){
   c.menuKey = key("MenuKey", c.menuKey); if(c.menuKey<=0 || c.menuKey>255) c.menuKey=0x2D;
   c.keyCycleFrames = key("KeyCycleFrames", c.keyCycleFrames);
   g_cfg=c;g_rt.activeProvider=c.provider;g_rt.outputFPSCap=c.outputFPSCap;
+  Log("RTX 20 compatibility settings: automatic=%d optIn=%d",int(c.autoRTX20),int(c.experimentalRTX20));
   if(c.provider==FGProvider::DLSSG)g_rt.appliedPreset=ReadDLSSGPreset();
   g_rt.presentPacing=c.presentPacing; g_rt.fpsCap=c.fpsCap; g_rt.menuKey=c.menuKey;g_rt.depthSeparation=c.depthSeparation;
   g_rt.frames = c.dlssgFrames; g_rt.fgUserOff = GetPrivateProfileIntA("fgvk","UserFGOff",0,path)!=0;
@@ -185,5 +190,9 @@ void LoadConfig(){
   Log("config %s: DLSSGFrames=%u (x%u) ReflexMode=%d ReflexSleep=%d TagHUDLess=%d TagUI=%d PresentPacing=%d FPSCap=%u MvecScaleNormalized=%d OnAfterEvalFrames=%u OffAfterIdleFrames=%u keys: toggleFG=0x%x cycle=0x%x",
       path, c.dlssgFrames, c.dlssgFrames+1, c.reflexMode, (int)c.reflexSleep, (int)c.tagHudless, (int)c.tagUI, (int)c.presentPacing, c.fpsCap, (int)c.mvecScaleNormalized, c.onAfterEvalFrames, c.offAfterIdleFrames,
       c.keyToggleFG, c.keyCycleFrames);
+}
+Rtx20AutoResult AutoEnableRtx20ForDevice(uint32_t vendor,const char* name){
+  char path[MAX_PATH]{};IniPath(path,sizeof(path));
+  return SaveAutomaticRtx20(g_cfg,vendor,name,path);
 }
 }

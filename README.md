@@ -1,14 +1,16 @@
 # RDR2-Vulkan-DLSSFG
 
-**Version 1.0.1 · kunSurenioRBG · Red Dead Redemption 2 only**
+**Version 1.0.2 · kunSurenioRBG · Red Dead Redemption 2 only**
 
-Frame generation for Red Dead Redemption 2 while the game renders with Vulkan. Version 1.0.1 improves XeSS focus recovery, game input, frame association and output telemetry.
+Frame generation for Red Dead Redemption 2 while the game renders with Vulkan. Version 1.0.2 restores the menu when FG cannot initialize and automatically configures the RTX 20 compatibility opt-in, while retaining the previous input and XeSS fixes.
 
 ![Native in-game menu rendered in an isolated preview with example telemetry](docs/screenshots/menu-generation.png)
 
 ## Features
 
 - Native Vulkan DLSS-G path with matching game inputs.
+- Menu recovery and clear GPU/provider errors when frame generation cannot start.
+- Automatic GeForce RTX 2060/2070/2080 compatibility setup with one game restart.
 - XeSS frame generation through the existing internal Vulkan/D3D12 interoperability path.
 - CUDA-backed NVIDIA adapter selection to handle certain duplicate DXGI identities.
 - Cached XeSS multiplier changes and corrected 2x presentation timing.
@@ -36,11 +38,11 @@ For HAGS, open **Windows Settings → System → Display → Graphics**, then op
 
 Also check **Windows Settings → System → Display → Advanced display** and select the intended monitor refresh rate. A higher output counter alone cannot make a 60 Hz display show 120 distinct frames per second.
 
-The default `CameraSource=Neutral` does not use ScriptHookRDR2 camera data. **ScriptHookRDR2 is not required for this default setup**, and the ASI loader is already included. Keep `EnableExperimentalRTX20=0` for the standard setup; RTX 20 support is a separate experimental opt-in, not a confirmed compatibility promise.
+The default `CameraSource=Neutral` does not use ScriptHookRDR2 camera data. **ScriptHookRDR2 is not required for this default setup**, and the ASI loader is already included. The default `AutoEnableRTX20=1` automatically saves the experimental compatibility opt-in for an active GeForce RTX 2060/2070/2080 when DLSS-G is selected. The first run can show **RESTART REQUIRED / FG-208**: save and restart RDR2 once to apply it. RTX 20 support remains experimental; this is not a compatibility guarantee for every card or driver.
 
 ### 2. Download the complete release
 
-Download [RDR2-Vulkan-DLSSFG-v1.0.1-full.zip](https://github.com/kunSurenioRBG/RDR2-Vulkan-DLSSFG/releases/download/v1.0.1/RDR2-Vulkan-DLSSFG-v1.0.1-full.zip) from the [1.0.1 release](https://github.com/kunSurenioRBG/RDR2-Vulkan-DLSSFG/releases/tag/v1.0.1).
+Download [RDR2-Vulkan-DLSSFG-v1.0.2-full.zip](https://github.com/kunSurenioRBG/RDR2-Vulkan-DLSSFG/releases/download/v1.0.2/RDR2-Vulkan-DLSSFG-v1.0.2-full.zip) from the [1.0.2 release](https://github.com/kunSurenioRBG/RDR2-Vulkan-DLSSFG/releases/tag/v1.0.2).
 
 Choose the asset ending in **`-full.zip`**. GitHub's automatic **Source code (zip)** and **Source code (tar.gz)** downloads contain source files, not a ready-to-install runtime bundle. The `.sha256` asset is an optional download-integrity checksum, not an installer.
 
@@ -52,7 +54,7 @@ The complete ZIP includes the official ASI loader, main ASI, default INI, correc
 2. Open the installation directory containing the actual **`RDR2.exe`**. In Steam, use **RDR2 → Properties → Installed Files → Browse**. A typical directory is `...\SteamLibrary\steamapps\common\Red Dead Redemption 2\`. For another launcher, locate that launcher's installed game directory.
 3. Back up any existing `RDR2VulkanFG.asi`, `RDR2VulkanFG.ini`, `RDR2VulkanFG/` directory and `dinput8.dll` before replacing them.
 4. If another mod already supplies `dinput8.dll`, preserve that file and check its ASI-loading compatibility before replacing it. The filename alone does not identify the loader, and other mods may depend on it.
-5. Extract the **contents** of the full ZIP directly into the directory containing `RDR2.exe`, retaining all subdirectories. Do not leave the files inside an extra `RDR2-Vulkan-DLSSFG-v1.0.1-full` folder, and do not put them in `Documents\Rockstar Games` or a generic `mods` folder.
+5. Extract the **contents** of the full ZIP directly into the directory containing `RDR2.exe`, retaining all subdirectories. Do not leave the files inside an extra `RDR2-Vulkan-DLSSFG-v1.0.2-full` folder, and do not put them in `Documents\Rockstar Games` or a generic `mods` folder.
 
 The resulting layout should be:
 
@@ -122,6 +124,7 @@ ReflexSleep=0
 NativeHUDProtection=1
 AntiTearing=0
 AntiGhostHistory=1
+AutoEnableRTX20=1
 EnableExperimentalRTX20=0
 DebugLogging=0
 Diagnostics=0
@@ -139,9 +142,12 @@ This is a **subset of the supplied INI**, not a replacement for the whole file. 
 | `ReflexSleep=0` | Keep the release's native Vulkan wait setting. This does not control XeSS pacing. |
 | `NativeHUDProtection=1` | Keep the release's experimental native HUD protection enabled. It is not a promise of artifact-free UI. |
 | `AntiGhostHistory=1` | Keep input-history recovery enabled. |
+| `AutoEnableRTX20=1` | On a detected GeForce RTX 2060/2070/2080 with DLSS-G selected, save `EnableExperimentalRTX20=1` for the next launch and request one game restart. Missing keys in older INIs also default to automatic setup. To opt out, set both RTX20 options to `0`. |
 | Diagnostic settings | Keep all three at `0` for normal gameplay. Basic errors/recovery evidence are still written to the normal log. |
 
 Leave the other supplied settings, including preset and camera options, unchanged for the first run. The menu saves ordinary setting changes; manually editing the INI while RDR2 is open can be overwritten by those saves.
+
+**RTX 20 first run:** when **RESTART REQUIRED / FG-208** appears, the setting has already been saved. Close the game completely and open it again once. No manual INI edit is needed. If saving fails, the error details explain the manual fallback. The automatic setup preserves XeSS/Off selections and does not opt GTX, AMD, Intel, RTX 30/40/50 or similarly named professional cards into the Turing route. RTX 2050 and RTX 2000 Ada are excluded from this automatic selection.
 
 ### 6. Verify generation and smoothness
 
@@ -157,11 +163,13 @@ The output counter reports SDK/proxy submissions, not verified physical display 
 | Symptom | Checks and next step |
 |---|---|
 | Insert does not open the menu | Verify the files are beside the actual `RDR2.exe`, the game uses Vulkan, and your ASI loader loads this ASI. Check the saved `MenuKey` in an older INI. Look for `RDR2VulkanFG.log` beside the executable; no new log suggests a loading/location problem. |
-| Persistent `WAITING FOR INPUTS` or FG-104/input errors | Confirm in-game DLSS is enabled and test in the loaded world. Verify version 1.0.1 or later and the complete matching runtime bundle. If errors continue, record the exact code and log; do not force unverified resource/layout settings. |
+| Persistent `WAITING FOR INPUTS` or FG-104/input errors | Confirm in-game DLSS is enabled and test in the loaded world. Verify version 1.0.2 or later and the complete matching runtime bundle. If errors continue, record the exact code and log; do not force unverified resource/layout settings. |
 | FG-201 / FG-202 / provider initialization or settings errors | Check **Error details and next steps**, HAGS for DLSS-G, driver compatibility and the complete `Core`, `Streamline` and `XeSS` directories. Restore the DLL family from the same full release if files have been mixed. A loaded core alone does not prove the provider initialized successfully. |
+| `RESTART REQUIRED` / FG-208 on RTX 20 | The mod saved the compatibility setting automatically. Save progress and restart RDR2 once, keeping Vulkan selected. If you want automatic setup disabled, set both `AutoEnableRTX20=0` and `EnableExperimentalRTX20=0` with the game closed. |
+| FG-207 / unsupported GPU | This build requires the game's RTX DLSS input path. The menu remains available, but GTX/AMD/Intel support cannot be added by enabling the RTX20 flag. |
 | Provider selection has no effect | Follow the menu's restart message. Changing between native DLSS-G and XeSS requires closing and reopening the game. |
 | High output FPS but poor motion or delayed input | Compare base FPS and frame times with FG off; check the monitor refresh rate, conflicting limits, synchronization and overlays. Return to 2x and a stable base configuration. More generated frames do not repair a low or irregular simulation rate. |
-| Input fails after Alt+Tab or multiplier changes | Close the overlay with Insert, save if possible, and restart the game. Confirm the current full package is installed. If reproducible, report the exact sequence and both logs described below. Version 1.0.1 includes fixes for these paths, but does not establish every sequence is fault-free. |
+| Input fails after Alt+Tab or multiplier changes | Close the overlay with Insert, save if possible, and restart the game. Confirm the current full package is installed. If reproducible, report the exact sequence and both logs described below. Version 1.0.2 includes fixes for these paths, but does not establish every sequence is fault-free. |
 | The game fails to start after installation | Restore your backed-up mod/loader files to isolate the change. Check the Visual C++ x64 runtime and conflicting injectors. Keep game-owned DLLs intact; use the launcher to verify game files if those were previously replaced. |
 
 For a report, include the mod release, GPU, driver version, Windows version/HAGS setting, game API, DLSS quality, FG provider, multiplier and reproduction steps. Attach **`RDR2VulkanFG.log`** from beside `RDR2.exe`; also retain **`RDR2VulkanFG.previous.log`** if you restarted after the failure. Review logs for personal paths before sharing them. Detailed logging is optional and should be enabled only for a targeted capture, then disabled again.
@@ -170,7 +178,7 @@ For a report, include the mod release, GPU, driver version, Windows version/HAGS
 
 **Update:** close the game, back up the current mod, and extract the new full release in the same layout. Keep your personal INI if you want your settings, then compare it with the new defaults and release notes. Update the ASI and matching runtime bundle together. A retained provider/backend selection takes precedence over the new-install defaults.
 
-**Reset settings:** with the game closed, rename your current INI as a backup and copy the default INI from the release. This restores the release's native DLSS-G 2x baseline and default Insert menu key.
+**Reset settings:** with the game closed, rename your current INI as a backup and copy the default INI from the release. This restores the release's DLSS-G 2x baseline, default Insert key and automatic RTX20 setup policy; eligible RTX20 cards will request the one-time game restart again.
 
 **Uninstall:** close RDR2, then remove this mod's `RDR2VulkanFG.asi`, `RDR2VulkanFG.ini` and dedicated `RDR2VulkanFG/` directory, or restore your pre-install backup. Remove/restore `dinput8.dll` only if it was installed solely for this mod; other ASI mods may need it. Leave the game's own DLLs and files used by other mods intact. The optional FG logs can be archived or removed separately.
 
@@ -186,7 +194,7 @@ Provider availability and maximum multipliers depend on the selected runtime and
 
 ## Build and validation
 
-See [build instructions](docs/BUILD.md), [validation](docs/VALIDATION.md), [release notes](docs/RELEASE-1.0.1.md) and [implementation notes](docs/MAINTAINER-NOTES.md).
+See [build instructions](docs/BUILD.md), [validation](docs/VALIDATION.md), [release notes](docs/RELEASE-1.0.2.md) and [implementation notes](docs/MAINTAINER-NOTES.md).
 
 The fixes were tested on an RTX 3080 Ti, and the user confirmed smooth gameplay. A five-second XeSS 3x sample accepted all 224 game frames, with zero SDK-disabled batches and one initial history reset. Brief recovery can still occur when changing the multiplier. Output telemetry measures SDK/proxy submissions rather than physical scanout. Menu preview images use example telemetry. See validation for the exact test scope.
 

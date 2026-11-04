@@ -443,6 +443,7 @@ void MenuBuildUI(){
     const char* stateText=!enabled?"OFF":generationError?"ERROR":Cfg().provider!=FGProvider::DLSSG?(generationActive?(displayedValid?"GENERATING":"MEASUREMENT UNAVAILABLE"):"WAITING"):
       fg.state==FGState::Generating?"GENERATING":fg.state==FGState::Error?"ERROR":fg.state==FGState::EnabledUnmeasured?(fg.measuredRatio>=.99f?"ENABLED - NO GAIN MEASURED":(warnings&(unsigned)RuntimeErrors::Warning::Telemetry)?"MEASUREMENT UNAVAILABLE":"MEASURING"):"WAITING";
     if(ActiveProvider()==FGProvider::XeSS && enabled && !generationError)stateText=generationActive.load()?(ratio.load()>1.f?"GENERATING":status.load()?XeSSResultName((int32_t)status.load()):"ENABLED - NATIVE FRAME"):"WAITING FOR INPUTS";
+    for(size_t i=0;i<errors.count;++i)if(errors.entries[i].code==RuntimeErrors::Code::CompatibilityRestart)stateText="RESTART REQUIRED";
     if(ImGui::BeginTabBar("ControlPages",ImGuiTabBarFlags_FittingPolicyResizeDown)){
     if(ImGui::BeginTabItem("Generation",nullptr,PageFlags(0))){
     ImGui::Spacing();

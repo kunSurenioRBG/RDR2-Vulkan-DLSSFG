@@ -6,7 +6,7 @@
 #include "config.h"
 namespace fgvk {
 bool XessPlanDevice(VkInstance,VkPhysicalDevice,const VkDeviceCreateInfo*,VkDeviceCreateInfo&,PFN_vkGetInstanceProcAddr);
-void XessDeviceReady(VkInstance,VkPhysicalDevice,VkDevice,uint32_t,PFN_vkGetInstanceProcAddr,PFN_vkGetDeviceProcAddr);
+bool XessDeviceReady(VkInstance,VkPhysicalDevice,VkDevice,uint32_t,PFN_vkGetInstanceProcAddr,PFN_vkGetDeviceProcAddr);
 uint32_t XessGraphicsFamily();
 bool XessValidatePresentQueue(VkQueue,const VkPresentInfoKHR*);
 PFN_vkVoidFunction XessInstanceFn(const char*,PFN_vkVoidFunction);

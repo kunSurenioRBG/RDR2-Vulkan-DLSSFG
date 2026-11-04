@@ -26,6 +26,7 @@ struct Config {
   FGProvider provider=FGProvider::DLSSG;
   bool nativeDLSSGBackend=true;
   bool experimentalRTX20=false;
+  bool autoRTX20=true; // Save the RTX 20 compatibility opt-in for the next launch.
   uint32_t applicationId = 0; // do not inherit another game's NGX identity
 
   uint32_t dlssgFrames = 1;      // generated frames per real frame: 1 = x2, 2 = x3, 3 = x4

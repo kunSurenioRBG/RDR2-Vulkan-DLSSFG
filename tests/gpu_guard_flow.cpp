@@ -1,32 +1,26 @@
-// Exercise the real guard control flow with non-interactive notification/exit
-// substitutes. No game, window, thread suspension or process kill is executed.
-#include <windows.h>
-#include <cstdlib>
-#include <cstdio>
-#include <cwchar>
-static bool simulated{},notified{},closed{},attempted{},valid=true;
-static int WINAPI GuardTestMessageBox(HWND,const wchar_t* text,const wchar_t*,UINT flags){
- valid=valid && !notified && !attempted && (flags&MB_TASKMODAL) &&
-  wcsstr(text,L"RDR2VulkanFG.asi") && wcsstr(text,L"RDR2VulkanFGCamera.asi") &&
-  wcsstr(text,L"RDR2VulkanFG.ini") && wcsstr(text,L"RDR2VulkanFG (folder)") &&
-  wcsstr(text,L"close Red Dead Redemption 2") && bool(wcsstr(text,L"TEST MODE"))==simulated;
- notified=true;closed=true;return IDOK;
-}
-static BOOL WINAPI GuardTestTerminateProcess(HANDLE process,UINT code){
- valid=valid && notified && closed && process==GetCurrentProcess() && code==ERROR_NOT_SUPPORTED;
- attempted=true;return FALSE; // Also exercise the ExitProcess fallback.
-}
-[[noreturn]] static void WINAPI GuardTestExitProcess(UINT code){
- valid=valid && notified && closed && attempted && code==ERROR_NOT_SUPPORTED;
- std::printf("AMD guard %s flow: warning/removal instructions before current-process termination, fallback verified: %s\n",simulated?"simulated":"real",valid?"PASS":"FAIL");
- std::exit(valid?0:1);
-}
-#define MessageBoxW GuardTestMessageBox
-#define TerminateProcess GuardTestTerminateProcess
-#define ExitProcess GuardTestExitProcess
 #include "../src/gpu_guard.cpp"
-#undef MessageBoxW
-#undef TerminateProcess
-#undef ExitProcess
+#include <cstdio>
+#include <cstring>
 namespace fgvk {void Log(const char*,...) {}}
-int main(int argc,char**){simulated=argc>1;if(fgvk::IsGpuBlocked())return 2;fgvk::BlockUnsupportedGpu(simulated);}
+int main(){
+ using namespace fgvk;int failures=0;
+ auto check=[&](bool value){if(!value)++failures;};
+ check(!IsGpuBlocked());
+ for(auto name:{"NVIDIA GeForce RTX 2060","NVIDIA GeForce RTX 3080 Ti","NVIDIA GeForce RTX 4090","NVIDIA GeForce RTX 5090"})check(FrameGenerationGpu(0x10de,name)==GpuCompatibility::RTX);
+ check(FrameGenerationGpu(0x10de,"NVIDIA GeForce GTX 1660 SUPER")==GpuCompatibility::GTX);
+ check(FrameGenerationGpu(0x1002,"AMD Radeon")==GpuCompatibility::AMD);
+ check(FrameGenerationGpu(0x8086,"Intel Arc")==GpuCompatibility::Intel);
+ check(FrameGenerationGpu(0,"RTX 3080")==GpuCompatibility::Unknown);
+ check(FrameGenerationGpu(0x10de,nullptr)==GpuCompatibility::Unknown);
+ ReportUnsupportedGpu(0x10de,"NVIDIA GeForce GTX 1660 SUPER");
+ check(IsGpuBlocked());
+ auto errors=RuntimeErrors::SnapshotErrors();
+ check(errors.count==1 && errors.entries[0].code==RuntimeErrors::Code::UnsupportedGpu);
+ check(std::strstr(errors.entries[0].detail.data(),"GTX") && std::strstr(errors.entries[0].detail.data(),"DLSS Super Resolution"));
+ RuntimeErrors::ClearError(RuntimeErrors::Code::UnsupportedGpu);
+ ReportUnsupportedGpu(0x1002,"AMD Radeon",true);
+ errors=RuntimeErrors::SnapshotErrors();
+ check(errors.count==1 && std::strstr(errors.entries[0].detail.data(),"TEST MODE"));
+ std::printf("GPU compatibility: RTX/GTX/AMD/Intel/unknown, capture disabled, error reported and caller returned without blocking/exit: %s\n",failures?"FAIL":"PASS");
+ return failures?1:0;
+}

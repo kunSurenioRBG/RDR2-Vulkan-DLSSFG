@@ -1,4 +1,20 @@
-# Version 1.0.1 validation
+# Version 1.0.2 validation
+
+## Startup recovery and automatic RTX20 setup
+
+Users reported that the startup-recovery test build restored the menu on previously affected systems. They also reported that manually saving `EnableExperimentalRTX20=1` and restarting resolved their RTX20 provider error. The automatic writer in this release implements that next-launch configuration step; direct gameplay confirmation of the new automatic step is still pending.
+
+The tested automatic-setup candidate ASI SHA256 was `50f564eb0e832c0f50b377162b83403b77bdfd802fd72ed87a00a81e80409100`. The final release rebuild changes version/log labels to 1.0.2 relative to that candidate. GTX, AMD and Intel remain unsupported by this DLSS-input integration. RTX20 uses the existing experimental interoperability route; RDR2 remains on Vulkan.
+
+Test-Startup exercises extracted production routing functions with a mock driver: missing-provider creation, valid native/interoperability routing, reentry, failed creation/retry, foreign devices, native extension preservation and Acquire2 forwarding without Streamline. The v1.0.1 witness reproduces the expected missing-owner failure. Additional fixtures cover menu readiness, diagnostics, owner concurrency, presentation routing, locking and nonblocking GPU rejection.
+
+The automatic-configuration test calls the production writer against a real temporary Windows INI. It verifies save/readback, idempotence, preservation of other settings/sections and the active provider, GeForce RTX2060/2070/2080 selection, rejection of GTX/other vendors/other generations/similarly named cards, opt-out, existing opt-in, XeSS/Off and I/O failure. The running provider is not changed after its startup hooks have been selected.
+
+The focused input/focus and XeSS pacing/lifecycle suites also pass. Packaging verifies all 20 file entries, 17 Windows x64 binary modules, static import resolution, runtime hashes, mandatory notices and default configuration. Runtime DLLs and the ASI loader retain the verified previous-release identities.
+
+Black-screen reports without logs remain unresolved. No exhaustive all-hardware, clean-machine, long-session or physical scanout validation is claimed. Restoring the fallback menu does not establish universal FG support.
+
+## Version 1.0.1 validation history
 
 ## XeSS input/focus recovery update
 

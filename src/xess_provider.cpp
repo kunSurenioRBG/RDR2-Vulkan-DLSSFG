@@ -427,25 +427,26 @@ bool XessPlanDevice(VkInstance i,VkPhysicalDevice p,const VkDeviceCreateInfo* ci
  if(!planned){Error(RuntimeErrors::Code::ProviderInit,plan.Error());return false;}out=*plan.Info();
  Log("XeSS queue plan: graphicsFamily=%u requestedFamilies=%u; original queue requests preserved",family,ci->queueCreateInfoCount);return true;
 }
-void XessDeviceReady(VkInstance i,VkPhysicalDevice p,VkDevice d,uint32_t f,PFN_vkGetInstanceProcAddr g,PFN_vkGetDeviceProcAddr get){
+bool XessDeviceReady(VkInstance i,VkPhysicalDevice p,VkDevice d,uint32_t f,PFN_vkGetInstanceProcAddr g,PFN_vkGetDeviceProcAddr get){
  std::lock_guard<std::recursive_mutex> guard(lock);instance=i;physical=p;device=d;gi=g;gd=get;
  sdk.Select(Cfg().provider);slDevicePrepared=Cfg().provider==FGProvider::DLSSGBridge;
- if(!planned)return;
+ if(!planned)return false;
  queues.clear();graphicsQueue=VK_NULL_HANDLE;auto getQueue=Fn<PFN_vkGetDeviceQueue>("vkGetDeviceQueue");
- if(!getQueue){Error(RuntimeErrors::Code::ProviderInit,"XeSS native queue lookup unavailable");return;}
+ if(!getQueue){Error(RuntimeErrors::Code::ProviderInit,"XeSS native queue lookup unavailable");return false;}
  for(const auto& request:queueRequests)if(!(request.flags&VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT))for(uint32_t n=0;n<request.count;++n){
   VkQueue queue{};getQueue(d,request.family,n,&queue);if(!queue)continue;
   queues[queue]={request.family,request.flags};QueueMutex(queue);
   if(request.family==family && n==0)graphicsQueue=queue;
   Log("XeSS queue registered: queue=%p family=%u index=%u flags=0x%x",(void*)queue,request.family,n,request.flags);
  }
- if(!graphicsQueue){Error(RuntimeErrors::Code::ProviderInit,"XeSS selected graphics queue unavailable");return;}
- ready=bridge.Initialize(i,p,d,g,get,true);if(!ready){Error(RuntimeErrors::Code::ProviderInit,bridge.Error(),bridge.NativeResult());return;}
+ if(!graphicsQueue){Error(RuntimeErrors::Code::ProviderInit,"XeSS selected graphics queue unavailable");return false;}
+ ready=bridge.Initialize(i,p,d,g,get,true);if(!ready){Error(RuntimeErrors::Code::ProviderInit,bridge.Error(),bridge.NativeResult());return false;}
  D3D12_COMMAND_QUEUE_DESC desc{};desc.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
  ready=Dx(bridge.Native()->CreateCommandQueue(&desc,__uuidof(ID3D12CommandQueue),(void**)&dxQueue),"XeSS direct queue creation") &&
        Dx(bridge.Native()->CreateFence(0,D3D12_FENCE_FLAG_NONE,__uuidof(ID3D12Fence),(void**)&dxDone),"XeSS retirement fence creation");
  nativeDxQueue=dxQueue;
  dxEvent=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!dxEvent)ready=false;
+ return ready;
 }
 uint32_t XessGraphicsFamily(){std::lock_guard<std::recursive_mutex> guard(lock);return planned?family:UINT32_MAX;}
 bool PrepareLiveDLSSDevice(){

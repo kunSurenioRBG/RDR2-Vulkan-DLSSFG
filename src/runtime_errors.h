@@ -7,25 +7,25 @@
 #include <cstring>
 #include <mutex>
 
-// Stores only explicit failures reported by their owning subsystem. A successful
-// retry must clear its matching code; configuration requests are not failures.
+// Stores explicit failures and required-restart reasons from their subsystem.
+// Successful retries clear their matching code; ordinary requests are not errors.
 namespace RuntimeErrors {
 enum class Code : unsigned {
     CameraMissing, CameraApiMissing, CameraStale, InputState, InputInvalid,
     TagsFailed, ConstantsFailed, ProviderInit, ProviderOptions, ProviderState,
     VulkanDevice, MenuInit, MenuRender, FsrRuntime, FsrFeatures, FsrPrepare,
-    FsrPresent, HookInstall, PresentFailed, GenerationStalled, MenuInput, CursorHook, UnlockInit, MenuInputRecursion, FrameIndex, InputMissing, HardwareScheduling, Count
+    FsrPresent, HookInstall, PresentFailed, GenerationStalled, MenuInput, CursorHook, UnlockInit, MenuInputRecursion, FrameIndex, InputMissing, HardwareScheduling, UnsupportedGpu, CompatibilityRestart, Count
 };
 enum class Warning : std::uint32_t { VRAM=1, Telemetry=2 };
 inline constexpr std::size_t Capacity=static_cast<std::size_t>(Code::Count);
 inline bool Valid(Code c) { return static_cast<unsigned>(c)<Capacity; }
 inline const char* CodeId(Code c) {
-    constexpr const char* ids[]={"FG-101","FG-102","FG-103","FG-104","FG-105","FG-106","FG-107","FG-201","FG-202","FG-203","FG-204","UI-101","UI-102","FG-301","FG-302","FG-303","FG-304","SYS-101","SYS-102","FG-401","UI-103","UI-104","FG-205","UI-105","FG-108","FG-109","FG-206"};
+    constexpr const char* ids[]={"FG-101","FG-102","FG-103","FG-104","FG-105","FG-106","FG-107","FG-201","FG-202","FG-203","FG-204","UI-101","UI-102","FG-301","FG-302","FG-303","FG-304","SYS-101","SYS-102","FG-401","UI-103","UI-104","FG-205","UI-105","FG-108","FG-109","FG-206","FG-207","FG-208"};
     static_assert(sizeof(ids)/sizeof(*ids)==Capacity,"Every runtime code needs an ID");
     return Valid(c)?ids[static_cast<unsigned>(c)]:"UNKNOWN";
 }
 inline const char* Title(Code c) {
-    constexpr const char* titles[]={"Camera connection unavailable","Camera API unavailable","Camera data expired","DLSS resource state unavailable","Invalid DLSS inputs","Resource tagging failed","Frame constants rejected","Provider initialization failed","Provider options rejected","Provider state query failed","Vulkan device setup failed","Menu initialization failed","Menu rendering failed","FSR runtime unavailable","FSR Vulkan features unavailable","FSR preparation failed","FSR presentation failed","Hook installation failed","Presentation failed","Frame generation stalled","Menu input fallback active","Menu cursor hooks unavailable","MFG core initialization failed","Nested menu input callback bypassed","Frame index mismatch","DLSS inputs not detected","Windows GPU scheduling required"};
+    constexpr const char* titles[]={"Camera connection unavailable","Camera API unavailable","Camera data expired","DLSS resource state unavailable","Invalid DLSS inputs","Resource tagging failed","Frame constants rejected","Provider initialization failed","Provider options rejected","Provider state query failed","Vulkan device setup failed","Menu initialization failed","Menu rendering failed","FSR runtime unavailable","FSR Vulkan features unavailable","FSR preparation failed","FSR presentation failed","Hook installation failed","Presentation failed","Frame generation stalled","Menu input fallback active","Menu cursor hooks unavailable","MFG core initialization failed","Nested menu input callback bypassed","Frame index mismatch","DLSS inputs not detected","Windows GPU scheduling required","GPU unavailable for frame generation","Restart required for RTX 20 compatibility"};
     static_assert(sizeof(titles)/sizeof(*titles)==Capacity,"Every runtime code needs a title");
     return Valid(c)?titles[static_cast<unsigned>(c)]:"Unknown error";
 }
@@ -57,6 +57,8 @@ inline const char* Description(Code c) {
     case Code::MenuInputRecursion: return "A nested menu input callback was bypassed without changing the game's window procedure.";
     case Code::FrameIndex: return "NVIDIA frame token, DLSS inputs or presentation indices did not match. The mismatched input was rejected.";
     case Code::InputMissing: return "No DLSS input frames were captured during rendering. Frame generation cannot start.";
+    case Code::UnsupportedGpu: return "This GPU cannot supply the DLSS input path required by this build. Game rendering continues and the menu remains available.";
+    case Code::CompatibilityRestart: return "RTX 20 compatibility settings have been saved for the next launch. Frame generation is paused until the game is restarted.";
     case Code::HardwareScheduling: return "Streamline reports that Windows hardware-accelerated GPU scheduling (HAGS) is unavailable. DLSS-G cannot start.";
     default: return "An error was reported. See the details below.";
     }
@@ -69,7 +71,7 @@ inline const char* Action(Code c) {
     case Code::InputState: return "Return to gameplay with DLSS enabled. Report the log if this persists.";
     case Code::InputInvalid: return "Check that DLSS is enabled. Include the log if valid inputs do not resume.";
     case Code::TagsFailed: case Code::ConstantsFailed: return "Include this code and RDR2VulkanFG.log in your report.";
-    case Code::ProviderInit: return "Check the mod runtime files and perform a clean installation.";
+    case Code::ProviderInit: return "Read the provider details and check GPU compatibility and the matching mod runtime files. A complete reinstall cannot add unsupported hardware features.";
     case Code::ProviderOptions: case Code::ProviderState: return "Check provider details in the log. Include this code in your report.";
     case Code::VulkanDevice: return "Check Vulkan compatibility and include the log in your report.";
     case Code::MenuInit: case Code::MenuRender: return "Menu rendering will retry where possible. Include the log in your report.";
@@ -85,6 +87,8 @@ inline const char* Action(Code c) {
     case Code::MenuInputRecursion: return "Include this code and the log if other overlays or input hooks are active.";
     case Code::FrameIndex: return "Include FG-108 and RDR2VulkanFG.log. Frame index details are recorded automatically.";
     case Code::InputMissing: return "Enable the game's DLSS setting. If it is already enabled, check for another upscaling hook such as OptiScaler and include the log in your report.";
+    case Code::UnsupportedGpu: return "Use a compatible RTX GPU with in-game DLSS. GTX support cannot be enabled with the RTX 20 experimental flag. Disable or remove this mod to use the game without FG.";
+    case Code::CompatibilityRestart: return "Save your progress, close RDR2 completely and open it again once. No manual INI edit is needed. Keep the game on Vulkan.";
     case Code::HardwareScheduling: return "Enable Hardware-accelerated GPU scheduling in Windows Settings > System > Display > Graphics, then restart Windows.";
     default: return "Include the log in your report.";
     }

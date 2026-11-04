@@ -10,6 +10,7 @@ for key,value in {'FGProvider':'DLSSG','DLSSGBackend':'Native','CameraSource':'N
                   'ReflexSleep':'0','ReflexMode':'1','CameraAudit':'0','Diagnostics':'0',
                   'IntervalLogging':'0','DebugLogging':'0','OutputFPSCap':'0','MenuKey':'0x2D'}.items():
     assert c[key]==value,(key,c[key])
+assert c['AutoEnableRTX20']=='1' and c['EnableExperimentalRTX20']=='0'
 assert 'CheckUpdates' not in c
 assert not any('developer' in key or 'simulate' in key or 'benchmark' in key for key in c)
 menu=(root/'src/menu.cpp').read_text(encoding='utf-8')
@@ -25,6 +26,6 @@ assert 'reflexSleep=false' in config and '"ReflexSleep=0\\n"' in config
 assert not re.search(r'Checkbox\([^\n]*(?:Reflex|SDK sleep|Native Vulkan)',menu)
 branding=(root/'src/branding.h').read_text(encoding='utf-8')
 source=(root/'src/update_source.h').read_text(encoding='utf-8')
-assert 'kVersion="1.0.1"' in branding
+assert 'kVersion="1.0.2"' in branding
 assert '#define RDR2FG_NEXUS_MOD_ID 0' in source
-print('Version 1.0.1 defaults, manual update policy and preset/restart menu policy: PASS')
+print('Version 1.0.2 defaults, manual update policy and preset/restart menu policy: PASS')

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.2
+
+- Keep device ownership, swapchain registration and the menu available when FG initialization fails.
+- Forward native image acquisition safely without a Streamline resolver and retire unavailable-provider resource/extension transforms.
+- Replace blocking compatibility dialogs/process termination with FG-207 in the menu and log.
+- Check/log the actual Vulkan GPU and add basic Windows/device/provider startup evidence.
+- Automatically save the GeForce RTX2060/2070/2080 compatibility opt-in and show RESTART REQUIRED / FG-208; one game restart applies it. Add AutoEnableRTX20=0 opt-out.
+- Preserve other user settings and detect failed INI saves; retain the existing experimental RTX20 route and Vulkan game renderer.
+- Add production-routing and real-Windows-INI regressions.
+
 ## 1.0.1
 
 - Preserve host raw input and release messages, avoid menu mouse-capture ownership changes and clear overlay input on close.

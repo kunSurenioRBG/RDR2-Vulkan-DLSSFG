@@ -31,6 +31,7 @@
 #include "performance_probe.h"
 #include "vulkan_owner.h"
 #include "gpu_guard.h"
+#include "rtx20_config.h"
 #include "native_restart.h"
 #include "native_hud.h"
 #include <vulkan/vulkan_win32.h>
@@ -52,6 +53,7 @@ static VulkanOwner g_owner;
 static std::atomic<VkInstance> g_ownedInstance{nullptr};
 static std::atomic<VkDevice> g_ownedDevice{nullptr};
 static std::atomic<bool> frameGenerationAvailable{true};
+static GpuFamily preparedNativeFamily{GpuFamily::Unknown};
 
 // watchdog: counters + a position marker naming the in-flight call (inputs.cpp writes g_wdEvals/g_wdPos)
 std::atomic<uint32_t> g_wdPresents{0};
@@ -204,7 +206,7 @@ struct Reentry { Reentry(){ ++g_reentry; } ~Reentry(){ --g_reentry; } };
 // recursion that hangs slInit.
 static std::atomic<int> g_globalReal{0};
 struct GlobalReal { GlobalReal(){ ++g_globalReal; } ~GlobalReal(){ --g_globalReal; } };
-static inline bool ForceReal(){ return g_reentry || g_globalReal.load(std::memory_order_acquire) || IsGpuBlocked(); }
+static inline bool ForceReal(){ return g_reentry || g_globalReal.load(std::memory_order_acquire); }
 // Loader vkCreateDevice window: set while the loader's EXPORTED vkCreateDevice executes on this
 // thread (our detour on that export is attached late, in w_CreateInstance, so it is the outermost
 // one and covers other mods' post-create work). See exportroute.h.
@@ -213,10 +215,25 @@ static thread_local int g_loaderCreateReentry = 0;   // our re-entry depth when 
 static PFN_vkCreateDevice o_CreateDevice_export{};
 static PFN_vkCreateInstance o_CreateInstance_export{};
 static PFN_vkEnumerateDeviceExtensionProperties o_EnumerateExtensions{};
+static void DisableProvider(const char* reason,RuntimeErrors::Code code=RuntimeErrors::Code::ProviderInit){
+  frameGenerationAvailable=false;DisableFrameGenerationCapture();
+  ip_GIPA=nullptr;ip_GDPA=nullptr;t_CreateDevice=o_CreateDevice_export;
+  RuntimeErrors::ReportError(code,reason);
+  Log("FG startup unavailable: %s; native Vulkan rendering and menu dispatch retained",reason);
+}
+static bool ProviderExtensionsActive(){
+  return frameGenerationAvailable && !IsGpuBlocked() &&
+    (IsDX12Bridge(Cfg().provider) || (Cfg().provider==FGProvider::DLSSG && ip_GIPA && ip_GDPA));
+}
 static inline bool CallerIsStreamline(void*);
 static VKAPI_ATTR VkResult VKAPI_CALL GameExtensions(VkPhysicalDevice pd,const char* layer,uint32_t* count,VkExtensionProperties* output){
-  if(Cfg().provider!=FGProvider::DLSSG && !IsDX12Bridge(Cfg().provider))return o_EnumerateExtensions(pd,layer,count,output);
+  if(!ProviderExtensionsActive())return o_EnumerateExtensions(pd,layer,count,output);
   if(ForceReal() || CallerIsStreamline(_ReturnAddress()))return o_EnumerateExtensions(pd,layer,count,output);
+  // An enumerated iGPU must not change the active game's provider state.
+  auto properties=o_GIPA && gInstance?(PFN_vkGetPhysicalDeviceProperties)o_GIPA(gInstance,"vkGetPhysicalDeviceProperties"):nullptr;
+  if(!properties)return o_EnumerateExtensions(pd,layer,count,output);
+  VkPhysicalDeviceProperties info{};{Reentry guard;properties(pd,&info);}
+  if(FrameGenerationGpu(info.vendorID,info.deviceName)!=GpuCompatibility::RTX)return o_EnumerateExtensions(pd,layer,count,output);
   if(!count)return VK_ERROR_INITIALIZATION_FAILED;
   uint32_t nativeCount=0;
   VkResult result=o_EnumerateExtensions(pd,layer,&nativeCount,nullptr);
@@ -239,10 +256,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL GameExtensions(VkPhysicalDevice pd,const c
 static VKAPI_ATTR VkResult VKAPI_CALL w_CreateDevice(VkPhysicalDevice,const VkDeviceCreateInfo*,const VkAllocationCallbacks*,VkDevice*);
 static VKAPI_ATTR VkResult VKAPI_CALL h_CreateDeviceExport(VkPhysicalDevice pd, const VkDeviceCreateInfo* ci,
     const VkAllocationCallbacks* a, VkDevice* out){
-  // GPU support checks still run when capture is unavailable or simulated.
-  if(!ForceReal() && IsDX12Bridge(Cfg().provider) && gInstance){if(!t_CreateDevice)t_CreateDevice=o_CreateDevice_export;return w_CreateDevice(pd,ci,a,out);}
-  if(!ForceReal() && ip_GIPA && gInstance){
-    if(!t_CreateDevice){Reentry guard;t_CreateDevice=(PFN_vkCreateDevice)ip_GIPA(gInstance,"vkCreateDevice");}
+  // Ownership/menu bookkeeping is required even without a working provider.
+  // The wrapper itself rejects auxiliary physical devices and reservations.
+  if(!ForceReal() && gInstance){
+    if(!t_CreateDevice && ip_GIPA){Reentry guard;t_CreateDevice=(PFN_vkCreateDevice)ip_GIPA(gInstance,"vkCreateDevice");}
+    if(!t_CreateDevice)t_CreateDevice=o_CreateDevice_export;
     if(t_CreateDevice)return w_CreateDevice(pd,ci,a,out);
   }
   int prevReentry = g_loaderCreateReentry; g_loaderCreateReentry = g_reentry;
@@ -274,17 +292,18 @@ static void EnsureSlAndInterposer(){
   static bool inited=false; if(inited) return; inited=true;
   if(!frameGenerationAvailable)return;
   if(Cfg().provider!=FGProvider::DLSSG)return;
-  if(!LoadAmpereUnlock()){RuntimeErrors::ReportError(RuntimeErrors::Code::ProviderInit,GPUUnlockStatus());return;}
+  Log("FG startup: native provider preparation begin; preliminary adapter=%s",GPUName());
+  preparedNativeFamily=GPUFamily();
+  if(!LoadAmpereUnlock()){DisableProvider(GPUUnlockStatus());return;}
   Reentry _; GlobalReal _g;   // interposer load + slInit forward to the real loader (all threads)
   ip_GIPA = (PFN_vkGetInstanceProcAddr)SlProxyFn("vkGetInstanceProcAddr");
   ip_GDPA = (PFN_vkGetDeviceProcAddr)SlProxyFn("vkGetDeviceProcAddr");
-  if(!EnsureStreamlineInit()){ip_GIPA=nullptr;ip_GDPA=nullptr;Log("Streamline init failed; native Vulkan dispatch");return;}
+  if(!EnsureStreamlineInit()){DisableProvider("Streamline initialization failed; inspect the preceding runtime error");return;}
   Log("SL init in w_CreateInstance: ip_GIPA=%p ip_GDPA=%p", (void*)ip_GIPA,(void*)ip_GDPA);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL w_CreateInstance(
     const VkInstanceCreateInfo* ci, const VkAllocationCallbacks* a, VkInstance* out){
-  if(IsGpuBlocked())return o_CreateInstance_export(ci,a,out);
   if(!g_owner.ClaimInstance()){
     Reentry guard;
     auto r=o_CreateInstance_export?o_CreateInstance_export(ci,a,out):VK_ERROR_INITIALIZATION_FAILED;
@@ -292,6 +311,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_CreateInstance(
     return r;
   }
   StartDiagnosticCollector();LogModules();
+  Log("Vulkan startup begin: version 1.0.2; independent menu fallback and RTX 20 automatic setup enabled");
+  OSVERSIONINFOW os{};os.dwOSVersionInfoSize=sizeof(os);
+  using QueryVersion=LONG(WINAPI*)(OSVERSIONINFOW*);
+  auto queryVersion=(QueryVersion)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"RtlGetVersion");
+  if(queryVersion && queryVersion(&os)==0)Log("Windows version=%lu.%lu build=%lu",os.dwMajorVersion,os.dwMinorVersion,os.dwBuildNumber);
   InstallCreateDeviceExportHook();   // late attach: after other mods' load-time hooks, so ours is outermost
   EnsureSlAndInterposer();   // slInit here (loader lock released), NOT in the GIPA resolve
   // Resolve the interposer's vkCreateInstance now that SL is initialized.
@@ -300,7 +324,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_CreateInstance(
     Log("No active interposer; falling back to the Vulkan loader");
     auto nativeCreate=o_CreateInstance_export;
     auto r=nativeCreate?nativeCreate(ci,a,out):VK_ERROR_INITIALIZATION_FAILED;
-    if(r==VK_SUCCESS){gInstance=*out;g_ownedInstance.store(*out);}else g_owner.InstanceFailed();return r;
+    if(r==VK_SUCCESS){gInstance=*out;g_ownedInstance.store(*out);}else g_owner.InstanceFailed();
+    Log("Native Vulkan instance creation result=%d; instance=%p",int(r),r==VK_SUCCESS?(void*)*out:nullptr);return r;
   }
   VkResult r; { Reentry _; r = t_CreateInstance(ci, a, out); }
   if (r == VK_SUCCESS){ gInstance = *out;g_ownedInstance.store(*out); Log("w_CreateInstance ok instance=%p", (void*)gInstance); }
@@ -328,7 +353,6 @@ static void ResolvePacer(VkDevice dev);
 static VKAPI_ATTR VkResult VKAPI_CALL w_CreateDevice(
     VkPhysicalDevice pd, const VkDeviceCreateInfo* ci,
     const VkAllocationCallbacks* a, VkDevice* out){
-  if(IsGpuBlocked())return o_CreateDevice_export?o_CreateDevice_export(pd,ci,a,out):VK_ERROR_INITIALIZATION_FAILED;
   // Physical-device handles belong to an instance. Reserve the game's device
   // before calling the driver so overlapping helper creation stays native.
   auto owner=g_ownedInstance.load();
@@ -339,23 +363,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_CreateDevice(
     return r;
   }
   struct Reservation {bool committed=false;~Reservation(){if(!committed)g_owner.DeviceFailed();}} reservation;
-  if(Cfg().simulateUnsupportedAMD){frameGenerationAvailable=false;BlockUnsupportedGpu(true);}
+  if(Cfg().simulateUnsupportedAMD){DisableProvider("Test mode: simulated unsupported GPU",RuntimeErrors::Code::UnsupportedGpu);ReportUnsupportedGpu(0x1002,"simulated AMD",true);}
   // Use the actual game Vulkan device, not the first DXGI adapter (which can
   // be an AMD iGPU in a working NVIDIA laptop). No FG context exists yet.
   {Reentry guard;
     auto props=o_GIPA?(PFN_vkGetPhysicalDeviceProperties)o_GIPA(owner,"vkGetPhysicalDeviceProperties"):nullptr;
     if(props){
       VkPhysicalDeviceProperties info{};props(pd,&info);SetGpuInfo(info);
-      if(IsUnsupportedGpuVendor(info.vendorID)){
-        frameGenerationAvailable=false;BlockUnsupportedGpu(false);
+      Log("GPU Vulkan details: vendor=0x%x device=0x%x api=%u.%u.%u driverRaw=0x%x; active game adapter",
+        info.vendorID,info.deviceID,VK_VERSION_MAJOR(info.apiVersion),VK_VERSION_MINOR(info.apiVersion),VK_VERSION_PATCH(info.apiVersion),info.driverVersion);
+      if(FrameGenerationGpu(info.vendorID,info.deviceName)!=GpuCompatibility::RTX){
+        DisableProvider("The active Vulkan GPU cannot provide this build's RTX DLSS inputs",RuntimeErrors::Code::UnsupportedGpu);
+        ReportUnsupportedGpu(info.vendorID,info.deviceName);
       }
-    }
+      const auto rtx20=AutoEnableRtx20ForDevice(info.vendorID,info.deviceName);
+      if(rtx20==Rtx20AutoResult::RestartRequired){
+        RuntimeErrors::ClearError(RuntimeErrors::Code::ProviderInit);
+        RuntimeErrors::ClearError(RuntimeErrors::Code::UnlockInit);
+        DisableProvider("RTX 20 compatibility has been enabled in the INI. Save your game and restart RDR2 once to apply it. The game stays on Vulkan.",RuntimeErrors::Code::CompatibilityRestart);
+      }else if(rtx20==Rtx20AutoResult::SaveFailed){
+        DisableProvider("Could not save RTX 20 compatibility settings. With RDR2 closed, set EnableExperimentalRTX20=1 in RDR2VulkanFG.ini and restart. Check that the INI can be written.",RuntimeErrors::Code::ProviderOptions);
+      }
+      if(frameGenerationAvailable && Cfg().provider==FGProvider::DLSSG && preparedNativeFamily!=GPUFamily())
+        DisableProvider("Preliminary DXGI adapter family differs from the active Vulkan GPU; provider not reused across adapters");
+    }else DisableProvider("Active Vulkan GPU properties could not be resolved");
   }
   if(frameGenerationAvailable && Cfg().provider==FGProvider::DLSSGBridge){
     Reentry guard;GlobalReal real;
     // slInit must precede the bridge's D3D12CreateDevice, outside loader lock.
-    if(!LoadAmpereUnlock())RuntimeErrors::ReportError(RuntimeErrors::Code::ProviderInit,GPUUnlockStatus());
-    else if(!EnsureStreamlineD3D12Init())Log("DLSSG DX12 startup unavailable; bridge will keep native presentation and error menu");
+    if(!LoadAmpereUnlock())DisableProvider(GPUUnlockStatus());
+    else if(!EnsureStreamlineD3D12Init())DisableProvider("DLSS-G interoperability runtime initialization failed");
   }
   LogDebug("device create begin: physical=%p queueInfos=%u extensions=%u flags=0x%x",(void*)pd,ci->queueCreateInfoCount,ci->enabledExtensionCount,ci->flags);
   for(uint32_t i=0;i<ci->queueCreateInfoCount;++i){const auto& q=ci->pQueueCreateInfos[i];LogDebug("device requested queue[%u]: family=%u count=%u flags=0x%x",i,q.queueFamilyIndex,q.queueCount,q.flags);}
@@ -376,22 +413,32 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_CreateDevice(
     if(!matched){
       RuntimeErrors::ReportError(RuntimeErrors::Code::VulkanDevice,"Streamline physical-device association unavailable; using native device/menu dispatch");
       Log("SL physical-device association unavailable; FG disabled, native device creation selected");
-      frameGenerationAvailable=false;ip_GIPA=nullptr;ip_GDPA=nullptr;t_CreateDevice=o_CreateDevice_export;
+      DisableProvider("Streamline physical-device association unavailable",RuntimeErrors::Code::VulkanDevice);
     }else Log("SL physical-device association primed: instance=%p physical=%p count=%u",(void*)gInstance,(void*)pd,count);
   }
   // Interposer owns the device (its own surgery/queues). We only capture + kick off SL setup.
   VkDeviceCreateInfo planned{};const VkDeviceCreateInfo* selected=ci;
-  if(frameGenerationAvailable && IsDX12Bridge(Cfg().provider) && XessPlanDevice(gInstance,pd,ci,planned,o_GIPA))selected=&planned;
+  if(frameGenerationAvailable && IsDX12Bridge(Cfg().provider)){
+    if(XessPlanDevice(gInstance,pd,ci,planned,o_GIPA))selected=&planned;
+    else DisableProvider("Provider device planning failed; original Vulkan device settings retained");
+  }
   if(ip_GIPA){ Reentry guard; auto resolved=(PFN_vkCreateDevice)ip_GIPA(gInstance,"vkCreateDevice"); if(resolved) t_CreateDevice=resolved; }
-  VkResult r; { Reentry _; r = t_CreateDevice(pd, selected, a, out); }
-  if(r!=VK_SUCCESS && selected!=ci){if(IsDX12Bridge(Cfg().provider))frameGenerationAvailable=false;Log("Provider device feature request failed=%d; retrying original native device",r);Reentry guard;r=t_CreateDevice(pd,ci,a,out);}
+  if(!t_CreateDevice)t_CreateDevice=o_CreateDevice_export;
+  Log("Vulkan device creation begin: providerAvailable=%d interposer=%d",int(frameGenerationAvailable.load()),int(ip_GIPA!=nullptr));
+  VkResult r; { Reentry _; r = t_CreateDevice?t_CreateDevice(pd, selected, a, out):VK_ERROR_INITIALIZATION_FAILED; }
+  Log("Vulkan device creation end: result=%d",int(r));
+  if(r!=VK_SUCCESS && selected!=ci){DisableProvider("Provider device feature request failed; retrying the original Vulkan device");Reentry guard;r=t_CreateDevice?t_CreateDevice(pd,ci,a,out):VK_ERROR_INITIALIZATION_FAILED;Log("Native Vulkan device retry result=%d",int(r));}
   if (r == VK_SUCCESS){
     gPhysicalDevice = pd; gDevice = *out;g_ownedDevice.store(*out);reservation.committed=true;
     {auto vk=GetModuleHandleW(L"vulkan-1.dll");auto props=(PFN_vkGetPhysicalDeviceProperties)GetProcAddress(vk,"vkGetPhysicalDeviceProperties");if(props){VkPhysicalDeviceProperties info{};props(pd,&info);SetGpuInfo(info);LogDebug("GPU Vulkan details: vendor=0x%x device=0x%x api=%u.%u.%u driverRaw=0x%x",info.vendorID,info.deviceID,VK_VERSION_MAJOR(info.apiVersion),VK_VERSION_MINOR(info.apiVersion),VK_VERSION_PATCH(info.apiVersion),info.driverVersion);}
     auto queues=(PFN_vkGetPhysicalDeviceQueueFamilyProperties)GetProcAddress(vk,"vkGetPhysicalDeviceQueueFamilyProperties");if(queues){uint32_t count=0;queues(pd,&count,nullptr);if(count && count<=64){std::vector<VkQueueFamilyProperties> families(count);queues(pd,&count,families.data());for(uint32_t i=0;i<count&&i<families.size();++i)LogDebug("GPU available queue family[%u]: count=%u flags=0x%x",i,families[i].queueCount,families[i].queueFlags);}}}
     for (uint32_t i=0;i<ci->queueCreateInfoCount;i++){ gGraphicsFamily = ci->pQueueCreateInfos[i].queueFamilyIndex; break; }
     Log("w_CreateDevice ok device=%p phys=%p gfxFamily=%u", (void*)gDevice,(void*)pd,gGraphicsFamily);
-    if(frameGenerationAvailable && IsDX12Bridge(Cfg().provider)){Reentry guard;XessDeviceReady(gInstance,pd,gDevice,gGraphicsFamily,o_GIPA,NativeBackendGDPA);auto selectedFamily=XessGraphicsFamily();if(selectedFamily!=UINT32_MAX)gGraphicsFamily=selectedFamily;}
+    if(frameGenerationAvailable && IsDX12Bridge(Cfg().provider)){
+      Reentry guard;Log("Provider interoperability device initialization begin");
+      if(!XessDeviceReady(gInstance,pd,gDevice,gGraphicsFamily,o_GIPA,NativeBackendGDPA))DisableProvider("Provider interoperability device initialization failed; native presentation retained");
+      else{auto selectedFamily=XessGraphicsFamily();if(selectedFamily!=UINT32_MAX)gGraphicsFamily=selectedFamily;Log("Provider interoperability device initialization complete");}
+    }
     if(frameGenerationAvailable && ip_GDPA && Cfg().provider==FGProvider::DLSSG){ResolvePacer(gDevice);Reentry guard;OnDeviceCreated();}
     StartWatchdog();
   }
@@ -404,14 +451,13 @@ static PresentRoute RouteForPresent(const VkPresentInfoKHR* pi);
 static VKAPI_ATTR VkResult VKAPI_CALL w_CreateSwapchainKHR(
     VkDevice dev, const VkSwapchainCreateInfoKHR* ci,
     const VkAllocationCallbacks* a, VkSwapchainKHR* out){
-  if(IsGpuBlocked()){Reentry guard;return o_CreateSwapchainKHR_export(dev,ci,a,out);}
   SwapchainScope lifecycle;
-  xess_bridge::AllQueuesGuard queueGuard(IsDX12Bridge(Cfg().provider));
+  xess_bridge::AllQueuesGuard queueGuard(frameGenerationAvailable && IsDX12Bridge(Cfg().provider));
   VkSwapchainCreateInfoKHR stableCreate{};
-  if(ci && Cfg().antiTearing){stableCreate=*ci;stableCreate.presentMode=VK_PRESENT_MODE_FIFO_KHR;ci=&stableCreate;Log("Anti-tearing: FIFO presentation selected for swapchain creation");}
+  if(frameGenerationAvailable && ci && Cfg().antiTearing){stableCreate=*ci;stableCreate.presentMode=VK_PRESENT_MODE_FIFO_KHR;ci=&stableCreate;Log("Anti-tearing: FIFO presentation selected for swapchain creation");}
   if(frameGenerationAvailable && IsDX12Bridge(Cfg().provider)){Reentry guard;auto r=XessCreateSwapchain(dev,ci,a,out);if(r==VK_SUCCESS){TrackOwnedSwapchain(*out);auto getter=(PFN_vkGetSwapchainImagesKHR)XessOverride("vkGetSwapchainImagesKHR",NativeBackendGDPA(dev,"vkGetSwapchainImagesKHR"));MenuRegisterSwapchain(dev,gPhysicalDevice,gInstance,gGraphicsFamily,*out,ci,XessMenuGDPA,getter);uint32_t count=0;if(getter(dev,*out,&count,nullptr)==VK_SUCCESS && count>=2 && count<=8){std::vector<VkImage> images(count);if(getter(dev,*out,&count,images.data())==VK_SUCCESS)MenuCaptureImages(dev,*out,count,images.data());}}return r;}
   VkSwapchainCreateInfoKHR hudCreate{};
-  if(ci && NativeHudEnabled() && !(ci->imageUsage&VK_IMAGE_USAGE_TRANSFER_SRC_BIT)){
+  if(frameGenerationAvailable && ci && NativeHudEnabled() && !(ci->imageUsage&VK_IMAGE_USAGE_TRANSFER_SRC_BIT)){
     Reentry guard;auto caps=(PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)LoaderFn("vkGetPhysicalDeviceSurfaceCapabilitiesKHR");VkSurfaceCapabilitiesKHR supported{};
     if(caps && caps(gPhysicalDevice,ci->surface,&supported)==VK_SUCCESS && (supported.supportedUsageFlags&VK_IMAGE_USAGE_TRANSFER_SRC_BIT)){
       hudCreate=*ci;hudCreate.imageUsage|=VK_IMAGE_USAGE_TRANSFER_SRC_BIT;ci=&hudCreate;
@@ -427,7 +473,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_CreateSwapchainKHR(
         (int)ci->presentMode, ci->minImageCount); }
   GateOffForSwapchain();
   VkResult r; { Reentry _; r = t_CreateSwapchainKHR(dev, ci, a, out); }
-  if(r==VK_SUCCESS){TrackOwnedSwapchain(*out);Reentry guard;auto resolver=ip_GDPA?ip_GDPA:o_GDPA_real;auto getter=resolver?(PFN_vkGetSwapchainImagesKHR)resolver(dev,"vkGetSwapchainImagesKHR"):nullptr;MenuRegisterSwapchain(dev,gPhysicalDevice,gInstance,gGraphicsFamily,*out,ci,NativeBackendGDPA,getter);NativeHudRegister(dev,gPhysicalDevice,*out,ci,NativeBackendGDPA);}
+  if(r==VK_SUCCESS){TrackOwnedSwapchain(*out);Reentry guard;auto resolver=ip_GDPA?ip_GDPA:o_GDPA_real;auto getter=resolver?(PFN_vkGetSwapchainImagesKHR)resolver(dev,"vkGetSwapchainImagesKHR"):nullptr;MenuRegisterSwapchain(dev,gPhysicalDevice,gInstance,gGraphicsFamily,*out,ci,NativeBackendGDPA,getter);if(frameGenerationAvailable)NativeHudRegister(dev,gPhysicalDevice,*out,ci,NativeBackendGDPA);}
   static bool l2=false; if(!l2){ l2=true; Log("w_CreateSwapchainKHR -> %d sc=%p", (int)r, out?(void*)*out:nullptr); }
   return r;
 }
@@ -481,6 +527,7 @@ static void PacePresent(VkQueue q){
 }
 
 static void ApplyFPSCap(){
+  if(!frameGenerationAvailable)return;
   // Both bridges apply the same cap at frame start via Reflex or XeLL. A
   // second sleep after rendering competes with each SDK's output pacing.
   if(IsDX12Bridge(Cfg().provider) || (Cfg().provider==FGProvider::DLSSG && Cfg().reflexSleep))return;
@@ -496,11 +543,10 @@ static void ApplyFPSCap(){
   if(wait>0)Sleep((DWORD)((wait+999)/1000)); // No render-thread spin/yield loop.
 }
 static VKAPI_ATTR VkResult VKAPI_CALL w_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR* pi){
-  if(IsGpuBlocked()){Reentry guard;return o_QueuePresentKHR_export(q,pi);}
   if(RouteForPresent(pi)==PresentRoute::Native){
     static std::atomic<int> routed{0};
     if(routed.fetch_add(1)<5)Log("present routed native: swapchain %p was not created for the owned device",(pi && pi->swapchainCount && pi->pSwapchains)?(void*)pi->pSwapchains[0]:nullptr);
-    xess_bridge::QueueGuard queueGuard(q,IsDX12Bridge(Cfg().provider));
+    xess_bridge::QueueGuard queueGuard(q,frameGenerationAvailable && IsDX12Bridge(Cfg().provider));
     Reentry guard;
     if(o_QueuePresentKHR_export) return o_QueuePresentKHR_export(q, pi);
     return t_QueuePresentKHR ? t_QueuePresentKHR(q, pi) : VK_ERROR_INITIALIZATION_FAILED;
@@ -511,16 +557,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_QueuePresentKHR(VkQueue q, const VkPrese
   const bool trace=DebugLoggingEnabled() && (serial<=256 || serial%120==0);
   if(trace){Log("present[%u] enter: queue=%p waits=%u swapchains=%u",serial,(void*)q,pi?pi->waitSemaphoreCount:0,pi?pi->swapchainCount:0);if(pi){auto node=(const VkBaseInStructure*)pi->pNext;for(unsigned i=0;node && i<16;++i,node=node->pNext)Log("present[%u] pNext[%u] type=%d",serial,i,(int)node->sType);}}
   SwapchainScope lifecycle;
-  xess_bridge::QueueGuard queueGuard(q,IsDX12Bridge(Cfg().provider));
-  if(IsDX12Bridge(Cfg().provider) && !XessValidatePresentQueue(q,pi))return VK_ERROR_FEATURE_NOT_PRESENT;
+  xess_bridge::QueueGuard queueGuard(q,frameGenerationAvailable && IsDX12Bridge(Cfg().provider));
+  if(frameGenerationAvailable && IsDX12Bridge(Cfg().provider) && !XessValidatePresentQueue(q,pi))return VK_ERROR_FEATURE_NOT_PRESENT;
   if(trace)Log("present[%u] lifecycle lock acquired",serial);
   if(trace && pi){for(uint32_t i=0;i<pi->waitSemaphoreCount;++i)Log("present[%u] waitSemaphore[%u]=%p",serial,i,(void*)pi->pWaitSemaphores[i]);for(uint32_t i=0;i<pi->swapchainCount;++i)Log("present[%u] swapchain[%u]=%p imageIndex=%u",serial,i,(void*)pi->pSwapchains[i],pi->pImageIndices[i]);}
   StartMenu();
+  StartWatchdog();g_wdPresents.fetch_add(1);
+  if(!g_presentTid.load())g_presentTid.store((uint32_t)GetCurrentThreadId());
+  PosScope _p(1);
   if(!frameGenerationAvailable || (Cfg().provider==FGProvider::DLSSG && !ip_GDPA)){
+    static std::atomic<bool> pendingFirst{true};const bool first=pendingFirst.exchange(false);
+    if(first)Log("Native fallback first present: provider unavailable; menu startup independent of FG");
     PollHotkeys();Reentry guard;VkPresentInfoKHR overlay{};
     const auto* selected=MenuRender(q,pi,overlay)?&overlay:pi;
     const auto result=t_QueuePresentKHR?t_QueuePresentKHR(q,selected):VK_ERROR_INITIALIZATION_FAILED;
     MenuPresentCompleted(false,result);
+    if(first)Log("Native fallback first present result=%d",int(result));
     if(result==VK_SUCCESS || result==VK_SUBOPTIMAL_KHR)RecordGamePresent();
     return result;
   }
@@ -530,10 +582,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_QueuePresentKHR(VkQueue q, const VkPrese
     for(size_t i=0;i<reported.count;++i){const auto& e=reported.entries[i];Log("DIAGNOSTIC %s: %s; native=%d count=%llu detail=%s",e.id,e.title,e.native,(unsigned long long)e.count,e.detail.data());}
     const auto fg=GetFGSnapshot();Log("DIAGNOSTIC provider: requested=%u accepted=%u state=%d options=%d query=%d shown=%u measuredRatio=%.3f warnings=0x%x",(unsigned)fg.requested,(unsigned)fg.accepted,(int)fg.state,fg.optionsResult,fg.queryResult,fg.lastPresented,fg.measuredRatio,RuntimeErrors::GetWarnings());
   }
-  StartWatchdog();
-  g_wdPresents.fetch_add(1);
-  if(!g_presentTid.load()) g_presentTid.store((uint32_t)GetCurrentThreadId());
-  PosScope _p(1);
   NgxProbeTick();                  // cheap after hooked (one bool)
   if(frameGenerationAvailable && IsDX12Bridge(Cfg().provider)){PollHotkeys();bool seen=ConsumeEvalSeen();Reentry guard;VkPresentInfoKHR overlay{};auto selected=MenuRender(q,pi,overlay)?&overlay:pi;auto result=XessPresent(q,selected);MenuPresentCompleted(seen,result);if(result==VK_SUCCESS || result==VK_SUBOPTIMAL_KHR)RecordGamePresent();return result;}
   ProcessNativeRestart();
@@ -579,11 +627,10 @@ static PFN_vkAcquireNextImageKHR t_AcquireNextImageKHR{};
 static PFN_vkAcquireNextImage2KHR t_AcquireNextImage2KHR{};
 static PFN_vkGetSwapchainImagesKHR t_GetSwapchainImagesKHR{};
 static VKAPI_ATTR VkResult VKAPI_CALL w_GetSwapchainImagesKHR(VkDevice d,VkSwapchainKHR sc,uint32_t* count,VkImage* images){
-  if(IsGpuBlocked()){Reentry guard;return o_GetSwapchainImagesKHR_export(d,sc,count,images);}
   uint32_t capacity=images&&count?*count:0;
   VkResult result;{Reentry guard;result=t_GetSwapchainImagesKHR(d,sc,count,images);}
   if(images && count && (result==VK_SUCCESS || result==VK_INCOMPLETE))MenuCaptureImages(d,sc,*count,images);
-  if(images && count && result==VK_SUCCESS)NativeHudImages(d,sc,*count,images);
+  if(frameGenerationAvailable && images && count && result==VK_SUCCESS)NativeHudImages(d,sc,*count,images);
   static int logged=0;if(logged++<6)Log("Game swapchain images: capacity=%u returned=%u result=%d images=%s",capacity,count?*count:0,(int)result,images?"yes":"no");
   return result;
 }
@@ -596,12 +643,12 @@ static PFN_vkSetHdrMetadataEXT   t_SetHdrMetadataEXT{};
 static VKAPI_ATTR VkResult VKAPI_CALL w_AcquireNextImageKHR(VkDevice d, VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* idx){
   static bool logged=false; if(!logged){ logged=true; Log("game acquire: swapchain=%p timeout=%llu semaphore=%p fence=%p", (void*)sc, (unsigned long long)timeout, (void*)sem, (void*)fence); }
   VkResult r; { PosScope _(4); Reentry _r; r = t_AcquireNextImageKHR(d,sc,timeout,sem,fence,idx); }
-  if((r==VK_SUCCESS || r==VK_SUBOPTIMAL_KHR) && idx)NativeHudAcquire(sc,*idx);
+  if(frameGenerationAvailable && (r==VK_SUCCESS || r==VK_SUBOPTIMAL_KHR) && idx)NativeHudAcquire(sc,*idx);
   static int n=0; if(r!=VK_SUCCESS && n<10){ n++; Log("game acquire -> %d (index=%u)", (int)r, idx?*idx:0u); }
   return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL w_AcquireNextImage2KHR(VkDevice d,const VkAcquireNextImageInfoKHR* info,uint32_t* idx){
-  if(IsDX12Bridge(Cfg().provider)){PosScope position(4);Reentry guard;return t_AcquireNextImage2KHR?t_AcquireNextImage2KHR(d,info,idx):VK_ERROR_INITIALIZATION_FAILED;}
+  if(!frameGenerationAvailable || !ip_GDPA || IsDX12Bridge(Cfg().provider)){PosScope position(4);Reentry guard;return t_AcquireNextImage2KHR?t_AcquireNextImage2KHR(d,info,idx):VK_ERROR_INITIALIZATION_FAILED;}
   if(!info || info->deviceMask!=1){Reentry guard;return t_AcquireNextImage2KHR(d,info,idx);}
   {Reentry guard;t_AcquireNextImageKHR=(PFN_vkAcquireNextImageKHR)ip_GDPA(d,"vkAcquireNextImageKHR");}
   static bool logged=false;if(!logged){logged=true;Log("Game acquire2 bridged to Streamline acquire1; deviceMask=1");}
@@ -612,23 +659,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_WaitForFences(VkDevice d, uint32_t n, co
 }
 static VKAPI_ATTR VkResult VKAPI_CALL w_QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo* s, VkFence f){
   if(IsGpuBlocked()){Reentry guard;return t_QueueSubmit(q,n,s,f);}
-  xess_bridge::QueueGuard queueGuard(q,IsDX12Bridge(Cfg().provider));
+  xess_bridge::QueueGuard queueGuard(q,frameGenerationAvailable && IsDX12Bridge(Cfg().provider));
   if(IsDX12Bridge(Cfg().provider))for(uint32_t i=0;i<n;++i)XessBeforeSubmit(q,s[i].commandBufferCount,s[i].pCommandBuffers);
   PosScope _(6); VkResult r;{Reentry guard;r=t_QueueSubmit(q,n,s,f);}if(r==VK_SUCCESS)RecordFGSubmission(q,n,s);if(r==VK_SUCCESS)for(uint32_t i=0;i<n;++i){InputCaptureSubmitted(q,s[i].commandBufferCount,s[i].pCommandBuffers);RenderReprojectionSubmitted(q,s[i].commandBufferCount,s[i].pCommandBuffers);CommitCommands(s[i].commandBufferCount,s[i].pCommandBuffers);if(IsDX12Bridge(Cfg().provider)){HudCaptureOnSubmit(s[i].commandBufferCount,s[i].pCommandBuffers);XessSubmitted(q,s[i].commandBufferCount,s[i].pCommandBuffers);}}return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL w_QueueSubmit2(VkQueue q, uint32_t n, const VkSubmitInfo2* s, VkFence f){
   if(IsGpuBlocked()){Reentry guard;return t_QueueSubmit2(q,n,s,f);}
-  xess_bridge::QueueGuard queueGuard(q,IsDX12Bridge(Cfg().provider));
+  xess_bridge::QueueGuard queueGuard(q,frameGenerationAvailable && IsDX12Bridge(Cfg().provider));
   if(IsDX12Bridge(Cfg().provider))for(uint32_t i=0;i<n;++i)for(uint32_t j=0;j<s[i].commandBufferInfoCount;++j){auto c=s[i].pCommandBufferInfos[j].commandBuffer;XessBeforeSubmit(q,1,&c);}
   PosScope _(6);VkResult r;{Reentry guard;r=t_QueueSubmit2(q,n,s,f);}if(r==VK_SUCCESS)RecordFGSubmission2(q,n,s);if(r==VK_SUCCESS)for(uint32_t i=0;i<n;++i)for(uint32_t j=0;j<s[i].commandBufferInfoCount;++j){auto c=s[i].pCommandBufferInfos[j].commandBuffer;InputCaptureSubmitted(q,1,&c);RenderReprojectionSubmitted(q,1,&c);CommitCommands(1,&c);if(IsDX12Bridge(Cfg().provider)){HudCaptureOnSubmit(1,&c);XessSubmitted(q,1,&c);}}return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL w_DeviceWaitIdle(VkDevice d){
-  xess_bridge::AllQueuesGuard queueGuard(IsDX12Bridge(Cfg().provider));
+  xess_bridge::AllQueuesGuard queueGuard(frameGenerationAvailable && IsDX12Bridge(Cfg().provider));
   Log("game vkDeviceWaitIdle (tid=%lu)", (unsigned long)GetCurrentThreadId());
   VkResult r; { PosScope _(7); Reentry _r; r = t_DeviceWaitIdle(d); } return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL w_QueueWaitIdle(VkQueue q){
-  xess_bridge::QueueGuard queueGuard(q,IsDX12Bridge(Cfg().provider));
+  xess_bridge::QueueGuard queueGuard(q,frameGenerationAvailable && IsDX12Bridge(Cfg().provider));
   static int n=0; if(n<5){ n++; Log("game vkQueueWaitIdle queue=%p (tid=%lu)", (void*)q, (unsigned long)GetCurrentThreadId()); }
   PosScope _(8); return t_QueueWaitIdle(q);
 }
@@ -639,22 +686,22 @@ static VKAPI_ATTR void VKAPI_CALL w_SetHdrMetadataEXT(VkDevice d, uint32_t n, co
 // Swap in a wrapper for the names above; everything else passes straight through.
 static PFN_vkDestroySwapchainKHR t_DestroySwapchainKHR{};
 static VKAPI_ATTR void VKAPI_CALL w_DestroySwapchainKHR(VkDevice d,VkSwapchainKHR sc,const VkAllocationCallbacks* a){
-  if(IsGpuBlocked()){Reentry guard;return o_DestroySwapchainKHR_export(d,sc,a);}
   SwapchainScope lifecycle;
-  xess_bridge::AllQueuesGuard queueGuard(IsDX12Bridge(Cfg().provider));
-  if(Cfg().provider==FGProvider::DLSSG)GateOffForSwapchain();
+  xess_bridge::AllQueuesGuard queueGuard(frameGenerationAvailable && IsDX12Bridge(Cfg().provider));
+  if(frameGenerationAvailable && Cfg().provider==FGProvider::DLSSG)GateOffForSwapchain();
   UntrackOwnedSwapchain(sc);
   Reentry guard;MenuDestroySwapchain(d,sc);t_DestroySwapchainKHR(d,sc,a);
   // The provider must flush its asynchronous consumers before the tagged
   // snapshots are freed. These images are independent of the swapchain.
-  NativeHudDestroy(d,sc);
+  if(frameGenerationAvailable)NativeHudDestroy(d,sc);
 }
 static PFN_vkVoidFunction WrapDeviceFn(const char* name, PFN_vkVoidFunction ip){
-  if(IsDX12Bridge(Cfg().provider))ip=XessOverride(name,ip);
+  if(frameGenerationAvailable && IsDX12Bridge(Cfg().provider))ip=XessOverride(name,ip);
   if(!strcmp(name,"vkDestroySwapchainKHR")){t_DestroySwapchainKHR=(PFN_vkDestroySwapchainKHR)ip;return (PFN_vkVoidFunction)w_DestroySwapchainKHR;}
   if(!strcmp(name,"vkGetSwapchainImagesKHR")){t_GetSwapchainImagesKHR=(PFN_vkGetSwapchainImagesKHR)ip;return (PFN_vkVoidFunction)w_GetSwapchainImagesKHR;}
   if(!strcmp(name,"vkAcquireNextImage2KHR")){t_AcquireNextImage2KHR=(PFN_vkAcquireNextImage2KHR)ip;return (PFN_vkVoidFunction)w_AcquireNextImage2KHR;}
   if(!strcmp(name,"vkAcquireNextImageKHR")){ t_AcquireNextImageKHR=(PFN_vkAcquireNextImageKHR)ip; return (PFN_vkVoidFunction)w_AcquireNextImageKHR; }
+  if(!frameGenerationAvailable)return ip; // Only the menu lifecycle remains wrapped.
   if(!strcmp(name,"vkWaitForFences"))      { t_WaitForFences=(PFN_vkWaitForFences)ip;             return (PFN_vkVoidFunction)w_WaitForFences; }
   if(!strcmp(name,"vkQueueSubmit"))        { t_QueueSubmit=(PFN_vkQueueSubmit)ip;                 return (PFN_vkVoidFunction)w_QueueSubmit; }
   if(!strcmp(name,"vkQueueSubmit2") || !strcmp(name,"vkQueueSubmit2KHR")){ t_QueueSubmit2=(PFN_vkQueueSubmit2)ip; return (PFN_vkVoidFunction)w_QueueSubmit2; }
@@ -667,7 +714,7 @@ static PFN_vkVoidFunction WrapDeviceFn(const char* name, PFN_vkVoidFunction ip){
 
 // ---- wrapped device-proc-addr: hand the game interposer device fns, wrap present/swapchain --
    // real loader GDPA (Detours trampoline once the export is hooked)
-static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL NativeBackendGDPA(VkDevice d,const char* name){if(IsDX12Bridge(Cfg().provider)){auto raw=XessNativeExport(name);if(raw)return raw;}return o_GDPA_real?o_GDPA_real(d,name):nullptr;}
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL NativeBackendGDPA(VkDevice d,const char* name){if(frameGenerationAvailable && IsDX12Bridge(Cfg().provider)){auto raw=XessNativeExport(name);if(raw)return raw;}return o_GDPA_real?o_GDPA_real(d,name):nullptr;}
 static PFN_vkVoidFunction GameViewGDPA(VkDevice dev, const char* name);
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL w_GetDeviceProcAddr(VkDevice dev, const char* name){
   if (!name) return nullptr;
@@ -716,7 +763,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL h_GetInstanceProcAddr(VkInstance
   if(ip_GIPA){ Reentry _; ip = ip_GIPA(inst, name); }
   if(!ip) ip = o_GIPA ? o_GIPA(inst, name) : nullptr;
   if(!ip) return nullptr;
-  if(IsDX12Bridge(Cfg().provider) && !strcmp(name,"vkCreateWin32SurfaceKHR"))return XessInstanceFn(name,o_CreateWin32SurfaceKHR_export?(PFN_vkVoidFunction)o_CreateWin32SurfaceKHR_export:ip);
+  if(frameGenerationAvailable && IsDX12Bridge(Cfg().provider) && !strcmp(name,"vkCreateWin32SurfaceKHR"))return XessInstanceFn(name,o_CreateWin32SurfaceKHR_export?(PFN_vkVoidFunction)o_CreateWin32SurfaceKHR_export:ip);
   if(!strcmp(name,"vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)h_GetInstanceProcAddr;
   if(!strcmp(name,"vkCreateDevice"))    { t_CreateDevice   = (PFN_vkCreateDevice)ip;   return (PFN_vkVoidFunction)w_CreateDevice; }
   if(!strcmp(name,"vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)w_GetDeviceProcAddr;
@@ -726,11 +773,11 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL h_GetInstanceProcAddr(VkInstance
 }
 
 // ---- Vulkan function access for inputs.cpp (UI image, mem props) -------------------------
-void* DeviceFn(const char* name){ if(IsDX12Bridge(Cfg().provider))return (void*)NativeBackendGDPA(gDevice,name);return (ip_GDPA && gDevice) ? (void*)ip_GDPA(gDevice, name) : nullptr; }
+void* DeviceFn(const char* name){if(!gDevice)return nullptr;return (void*)(ip_GDPA?ip_GDPA(gDevice,name):NativeBackendGDPA(gDevice,name));}
 void* LoaderFn(const char* name){
   // instance-scope functions (e.g. vkGetPhysicalDeviceMemoryProperties) via the interposer GIPA
   if(IsDX12Bridge(Cfg().provider))return o_GIPA?(void*)o_GIPA(gInstance,name):nullptr;
-  return (ip_GIPA && gInstance) ? (void*)ip_GIPA(gInstance, name) : nullptr;
+  auto resolver=ip_GIPA?ip_GIPA:o_GIPA;return resolver && gInstance?(void*)resolver(gInstance,name):nullptr;
 }
 
 // ---- exported-entry detours: third parties see the game's view ----------------------------
@@ -841,44 +888,44 @@ static VKAPI_ATTR void VKAPI_CALL h_DestroySwapchainExport(VkDevice d,VkSwapchai
  if(ForceReal()){o_DestroySwapchainKHR_export(d,sc,a);return;}
  auto fn=(PFN_vkDestroySwapchainKHR)GameViewGDPA(d,"vkDestroySwapchainKHR");if(fn)fn(d,sc,a);
 }
-static void VKAPI_CALL CaptureExecute(VkCommandBuffer c,uint32_t n,const VkCommandBuffer* secondary){rawExecute(c,n,secondary);if(!IsGpuBlocked())ExecuteFGCommands(c,n,secondary);}
-static VkResult VKAPI_CALL CaptureSubmit(VkQueue q,uint32_t n,const VkSubmitInfo* s,VkFence f){if(IsGpuBlocked())return rawSubmit(q,n,s,f);xess_bridge::QueueGuard queueGuard(q,IsDX12Bridge(Cfg().provider));if(IsDX12Bridge(Cfg().provider))for(uint32_t i=0;i<n;++i)XessBeforeSubmit(q,s[i].commandBufferCount,s[i].pCommandBuffers);auto r=rawSubmit(q,n,s,f);if(r==VK_SUCCESS && !ForceReal())RecordFGSubmission(q,n,s);if(r==VK_SUCCESS)for(uint32_t i=0;i<n;++i){InputCaptureSubmitted(q,s[i].commandBufferCount,s[i].pCommandBuffers);RenderReprojectionSubmitted(q,s[i].commandBufferCount,s[i].pCommandBuffers);CommitCommands(s[i].commandBufferCount,s[i].pCommandBuffers);if(IsDX12Bridge(Cfg().provider)){HudCaptureOnSubmit(s[i].commandBufferCount,s[i].pCommandBuffers);XessSubmitted(q,s[i].commandBufferCount,s[i].pCommandBuffers);}}return r;}
-static VkResult VKAPI_CALL CaptureSubmit2(VkQueue q,uint32_t n,const VkSubmitInfo2* s,VkFence f){if(IsGpuBlocked())return rawSubmit2(q,n,s,f);xess_bridge::QueueGuard queueGuard(q,IsDX12Bridge(Cfg().provider));if(IsDX12Bridge(Cfg().provider))for(uint32_t i=0;i<n;++i)for(uint32_t j=0;j<s[i].commandBufferInfoCount;++j){auto c=s[i].pCommandBufferInfos[j].commandBuffer;XessBeforeSubmit(q,1,&c);}auto r=rawSubmit2(q,n,s,f);if(r==VK_SUCCESS && !ForceReal())RecordFGSubmission2(q,n,s);if(r==VK_SUCCESS)for(uint32_t i=0;i<n;++i)for(uint32_t j=0;j<s[i].commandBufferInfoCount;++j){auto c=s[i].pCommandBufferInfos[j].commandBuffer;InputCaptureSubmitted(q,1,&c);RenderReprojectionSubmitted(q,1,&c);CommitCommands(1,&c);if(IsDX12Bridge(Cfg().provider)){HudCaptureOnSubmit(1,&c);XessSubmitted(q,1,&c);}}return r;}
+static void VKAPI_CALL CaptureExecute(VkCommandBuffer c,uint32_t n,const VkCommandBuffer* secondary){rawExecute(c,n,secondary);if(frameGenerationAvailable && !IsGpuBlocked())ExecuteFGCommands(c,n,secondary);}
+static VkResult VKAPI_CALL CaptureSubmit(VkQueue q,uint32_t n,const VkSubmitInfo* s,VkFence f){if(!frameGenerationAvailable || IsGpuBlocked())return rawSubmit(q,n,s,f);xess_bridge::QueueGuard queueGuard(q,frameGenerationAvailable && IsDX12Bridge(Cfg().provider));if(IsDX12Bridge(Cfg().provider))for(uint32_t i=0;i<n;++i)XessBeforeSubmit(q,s[i].commandBufferCount,s[i].pCommandBuffers);auto r=rawSubmit(q,n,s,f);if(r==VK_SUCCESS && !ForceReal())RecordFGSubmission(q,n,s);if(r==VK_SUCCESS)for(uint32_t i=0;i<n;++i){InputCaptureSubmitted(q,s[i].commandBufferCount,s[i].pCommandBuffers);RenderReprojectionSubmitted(q,s[i].commandBufferCount,s[i].pCommandBuffers);CommitCommands(s[i].commandBufferCount,s[i].pCommandBuffers);if(IsDX12Bridge(Cfg().provider)){HudCaptureOnSubmit(s[i].commandBufferCount,s[i].pCommandBuffers);XessSubmitted(q,s[i].commandBufferCount,s[i].pCommandBuffers);}}return r;}
+static VkResult VKAPI_CALL CaptureSubmit2(VkQueue q,uint32_t n,const VkSubmitInfo2* s,VkFence f){if(!frameGenerationAvailable || IsGpuBlocked())return rawSubmit2(q,n,s,f);xess_bridge::QueueGuard queueGuard(q,frameGenerationAvailable && IsDX12Bridge(Cfg().provider));if(IsDX12Bridge(Cfg().provider))for(uint32_t i=0;i<n;++i)for(uint32_t j=0;j<s[i].commandBufferInfoCount;++j){auto c=s[i].pCommandBufferInfos[j].commandBuffer;XessBeforeSubmit(q,1,&c);}auto r=rawSubmit2(q,n,s,f);if(r==VK_SUCCESS && !ForceReal())RecordFGSubmission2(q,n,s);if(r==VK_SUCCESS)for(uint32_t i=0;i<n;++i)for(uint32_t j=0;j<s[i].commandBufferInfoCount;++j){auto c=s[i].pCommandBufferInfos[j].commandBuffer;InputCaptureSubmitted(q,1,&c);RenderReprojectionSubmitted(q,1,&c);CommitCommands(1,&c);if(IsDX12Bridge(Cfg().provider)){HudCaptureOnSubmit(1,&c);XessSubmitted(q,1,&c);}}return r;}
 static VkResult VKAPI_CALL CaptureCreatePool(VkDevice d,const VkCommandPoolCreateInfo* c,const VkAllocationCallbacks* a,VkCommandPool* o){
- auto fn=!ForceReal()?(PFN_vkCreateCommandPool)XessOverride("vkCreateCommandPool",(PFN_vkVoidFunction)rawCreatePool):rawCreatePool;return fn(d,c,a,o);
+ auto fn=frameGenerationAvailable && !ForceReal()?(PFN_vkCreateCommandPool)XessOverride("vkCreateCommandPool",(PFN_vkVoidFunction)rawCreatePool):rawCreatePool;return fn(d,c,a,o);
 }
 static void VKAPI_CALL CaptureDestroyPool(VkDevice d,VkCommandPool p,const VkAllocationCallbacks* a){
- auto fn=!ForceReal()?(PFN_vkDestroyCommandPool)XessOverride("vkDestroyCommandPool",(PFN_vkVoidFunction)rawDestroyPool):rawDestroyPool;fn(d,p,a);
+ auto fn=frameGenerationAvailable && !ForceReal()?(PFN_vkDestroyCommandPool)XessOverride("vkDestroyCommandPool",(PFN_vkVoidFunction)rawDestroyPool):rawDestroyPool;fn(d,p,a);
 }
 static VkResult VKAPI_CALL CaptureResetPool(VkDevice d,VkCommandPool p,VkCommandPoolResetFlags f){
- auto fn=!ForceReal()?(PFN_vkResetCommandPool)XessOverride("vkResetCommandPool",(PFN_vkVoidFunction)rawResetPool):rawResetPool;return fn(d,p,f);
+ auto fn=frameGenerationAvailable && !ForceReal()?(PFN_vkResetCommandPool)XessOverride("vkResetCommandPool",(PFN_vkVoidFunction)rawResetPool):rawResetPool;return fn(d,p,f);
 }
 static VkResult VKAPI_CALL CaptureAllocateCommands(VkDevice d,const VkCommandBufferAllocateInfo* c,VkCommandBuffer* o){
- auto fn=!ForceReal()?(PFN_vkAllocateCommandBuffers)XessOverride("vkAllocateCommandBuffers",(PFN_vkVoidFunction)rawAllocateCommands):rawAllocateCommands;return fn(d,c,o);
+ auto fn=frameGenerationAvailable && !ForceReal()?(PFN_vkAllocateCommandBuffers)XessOverride("vkAllocateCommandBuffers",(PFN_vkVoidFunction)rawAllocateCommands):rawAllocateCommands;return fn(d,c,o);
 }
 static void VKAPI_CALL CaptureFreeCommands(VkDevice d,VkCommandPool p,uint32_t n,const VkCommandBuffer* c){
- auto fn=!ForceReal()?(PFN_vkFreeCommandBuffers)XessOverride("vkFreeCommandBuffers",(PFN_vkVoidFunction)rawFreeCommands):rawFreeCommands;fn(d,p,n,c);
+ auto fn=frameGenerationAvailable && !ForceReal()?(PFN_vkFreeCommandBuffers)XessOverride("vkFreeCommandBuffers",(PFN_vkVoidFunction)rawFreeCommands):rawFreeCommands;fn(d,p,n,c);
 }
 static VkResult VKAPI_CALL CaptureCreateImage(VkDevice d,const VkImageCreateInfo* ci,const VkAllocationCallbacks* a,VkImage* out){
-  if(IsGpuBlocked())return rawCreateImage(d,ci,a,out);
+  if(!frameGenerationAvailable || IsGpuBlocked())return rawCreateImage(d,ci,a,out);
   if(IsDX12Bridge(Cfg().provider) && !ForceReal()){auto fn=(PFN_vkCreateImage)XessOverride("vkCreateImage",(PFN_vkVoidFunction)rawCreateImage);if(fn!=rawCreateImage)return fn(d,ci,a,out);}
   auto r=rawCreateImage(d,ci,a,out);
   if(r==VK_SUCCESS && ci && out){std::lock_guard<std::mutex> lock(resource_detail::mutex);resource_detail::images[*out]={ci->initialLayout,ci->usage,ci->format,ci->extent.width,ci->extent.height};}
   return r;
 }
 static void VKAPI_CALL CaptureDestroyImage(VkDevice d,VkImage image,const VkAllocationCallbacks* a){
-  if(IsGpuBlocked())return rawDestroyImage(d,image,a);
+  if(!frameGenerationAvailable || IsGpuBlocked())return rawDestroyImage(d,image,a);
   {std::lock_guard<std::mutex> lock(resource_detail::mutex);resource_detail::images.erase(image);resource_detail::submitted.erase(image);for(auto& p:resource_detail::commands)p.second.erase(image);}
   rawDestroyImage(d,image,a);
 }
 static void VKAPI_CALL CaptureBarrier(VkCommandBuffer c,VkPipelineStageFlags src,VkPipelineStageFlags dst,VkDependencyFlags dep,uint32_t nm,const VkMemoryBarrier* m,uint32_t nb,const VkBufferMemoryBarrier* b,uint32_t ni,const VkImageMemoryBarrier* images){
-  if(IsGpuBlocked())return rawBarrier(c,src,dst,dep,nm,m,nb,b,ni,images);
+  if(!frameGenerationAvailable || IsGpuBlocked())return rawBarrier(c,src,dst,dep,nm,m,nb,b,ni,images);
   if(IsDX12Bridge(Cfg().provider) && !ForceReal()){auto fn=(PFN_vkCmdPipelineBarrier)XessOverride("vkCmdPipelineBarrier",(PFN_vkVoidFunction)rawBarrier);if(fn!=rawBarrier){fn(c,src,dst,dep,nm,m,nb,b,ni,images);for(uint32_t i=0;i<ni;++i)ObserveBarrier(c,images[i].image,images[i].newLayout,images[i].subresourceRange);return;}}
   rawBarrier(c,src,dst,dep,nm,m,nb,b,ni,images);
   for(uint32_t i=0;i<ni;++i)ObserveBarrier(c,images[i].image,images[i].newLayout,images[i].subresourceRange);
 }
-static VkResult VKAPI_CALL CaptureBegin(VkCommandBuffer c,const VkCommandBufferBeginInfo* bi){if(!IsGpuBlocked()){ForgetCommand(c);ForgetFGCommand(c);HudCaptureForgetCommand(c);}return rawBegin(c,bi);}
-static VkResult VKAPI_CALL CaptureReset(VkCommandBuffer c,VkCommandBufferResetFlags flags){if(!IsGpuBlocked()){ForgetCommand(c);ForgetFGCommand(c);HudCaptureForgetCommand(c);}return rawReset(c,flags);}
+static VkResult VKAPI_CALL CaptureBegin(VkCommandBuffer c,const VkCommandBufferBeginInfo* bi){if(frameGenerationAvailable && !IsGpuBlocked()){ForgetCommand(c);ForgetFGCommand(c);HudCaptureForgetCommand(c);}return rawBegin(c,bi);}
+static VkResult VKAPI_CALL CaptureReset(VkCommandBuffer c,VkCommandBufferResetFlags flags){if(frameGenerationAvailable && !IsGpuBlocked()){ForgetCommand(c);ForgetFGCommand(c);HudCaptureForgetCommand(c);}return rawReset(c,flags);}
 bool InstallVkHooks(bool available){
   frameGenerationAvailable=available;
   HMODULE vk = GetModuleHandleA("vulkan-1.dll");
